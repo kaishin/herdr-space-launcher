@@ -5,8 +5,13 @@ import { promisify } from "node:util";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readList, addProjects, removeProject, markOpened, parseFolders, parseStatus, search, spaceFor, statusLabel, tilde, expand } from "../mods/SpaceLauncher/model.js";
-import { readStatus, readStatuses, seedPaths } from "../mods/SpaceLauncher/client.js";
+import {
+  ALL_MACHINES, KEY, projectKey, readList, addProjects, removeProject, markOpened,
+  parseSharedProjects, readRemoteOpened, markRemoteOpened, mergeProjects, mergeMachines,
+  machineOfflineLabel, filterByMachine,
+  parseFolders, parseStatus, search, spaceFor, statusLabel, tilde, expand,
+} from "../mods/SpaceLauncher/model.js";
+import { listMachines, readRemoteEnvironment, readRemoteProjects, readStatus, readStatuses, seedPaths } from "../mods/SpaceLauncher/client.js";
 
 const execute = promisify(execFile);
 // Herdr's exec contract: resolves { code, stdout, stderr }, rejects only when it can't start.
@@ -97,4 +102,116 @@ test("real folders: seeding, plain folders, repos, dirty trees and missing paths
   const seen = {};
   await readStatuses(exec, [repo, plain], (path, s) => { seen[path] = s; }, 1);
   assert.deepEqual(Object.keys(seen).sort(), [plain, repo].sort());
+});
+
+test("multi-machine projects: parsing shared.json, merging recency, filtering, search and spaceFor", () => {
+  const remoteJson = JSON.stringify({
+    other: true,
+    [KEY]: { projects: [{ path: "/u/Projects/Conjure/", added: 1, opened: 5 }, { path: "/srv/api", added: 2, opened: 2 }] },
+  });
+  const studio = parseSharedProjects(remoteJson, "studio");
+  assert.deepEqual(studio.map(p => [p.machine, p.path, p.opened]), [["studio", "/u/Projects/Conjure", 5], ["studio", "/srv/api", 2]]);
+  assert.deepEqual(parseSharedProjects("not json", "studio"), []);
+  assert.deepEqual(parseSharedProjects(null, "studio"), []);
+
+  const remoteOpened = markRemoteOpened(null, "studio", "/srv/api", 20);
+  assert.equal(readRemoteOpened(remoteOpened)[projectKey("/srv/api", "studio")], 20);
+
+  const local = [{ path: "/u/Projects/Conjure", added: 0, opened: 10 }];
+  const all = mergeProjects(local, { studio }, remoteOpened);
+  assert.equal(all.length, 3);
+  assert.equal(all.find(p => p.machine === "studio" && p.path === "/srv/api").opened, 20);
+  // Same path on two different machines stays distinct.
+  assert.equal(all.filter(p => p.path === "/u/Projects/Conjure").length, 2);
+
+  // Machine filtering.
+  assert.equal(filterByMachine(all, ALL_MACHINES).length, 3);
+  assert.deepEqual(filterByMachine(all, null).map(p => p.path), ["/u/Projects/Conjure"]);
+  assert.deepEqual(filterByMachine(all, "studio").map(p => p.path), ["/u/Projects/Conjure", "/srv/api"]);
+
+  // Search matches machine name and composite-keyed status branch without matching random substrings of "local".
+  const statuses = {
+    [projectKey("/srv/api", "studio")]: { branch: "deploy-v2" },
+  };
+  assert.deepEqual(search(all, "studio conjure", statuses).map(p => [p.machine, p.path]), [["studio", "/u/Projects/Conjure"]]);
+  assert.deepEqual(search(all, "local conjure", statuses).map(p => [p.machine, p.path]), [[null, "/u/Projects/Conjure"]]);
+  assert.deepEqual(search(all, "deploy", statuses).map(p => [p.machine, p.path]), [["studio", "/srv/api"]]);
+  // Substrings of "local" must not spuriously match local projects.
+  assert.deepEqual(search(all, "loc", statuses), []);
+
+  // spaceFor matches the right machine only.
+  const spaceList = [
+    { id: "r", machine: "studio", folder: "/u/Projects/Conjure", tabs: [] },
+    { id: "l", machine: null, folder: "/u/Projects/Conjure", tabs: [] },
+  ];
+  assert.equal(spaceFor("/u/Projects/Conjure", spaceList, [], null)?.id, "l");
+  assert.equal(spaceFor("/u/Projects/Conjure", spaceList, [], "studio")?.id, "r");
+  assert.equal(spaceFor("/u/Projects/Conjure", spaceList, [], "vps"), null);
+});
+
+test("merging hc machines skips temporary sandboxes and surfaces offline states", () => {
+  const merged = mergeMachines(
+    [
+      { name: "vps", state: "needs_login", temporary: false },
+      { name: "sandbox-1", state: "connected", temporary: true },
+      { name: "studio", state: "connected", temporary: false },
+    ],
+    [
+      { name: null, layout: "ready" },
+      { name: "studio", layout: "ready" },
+      { name: "vps", layout: "unavailable" },
+    ],
+    [{ id: "s1", machine: "mini" }],
+  );
+  assert.deepEqual(merged.map(m => m.name), ["mini", "studio", "vps"]);
+  assert.equal(merged.find(m => m.name === "studio").ready, true);
+  assert.equal(merged.find(m => m.name === "vps").connected, false);
+  assert.equal(machineOfflineLabel(merged.find(m => m.name === "vps")), "needs login");
+  assert.equal(machineOfflineLabel(merged.find(m => m.name === "studio")), null);
+});
+
+test("remote client readers pass `on` through exec/readTextFile and honor HERDR_APP_HOME", async () => {
+  const calls = [];
+  const fakeExec = async (cmd, args, opts) => {
+    calls.push([cmd, args, opts]);
+    if (cmd === "sh") return { code: 0, stdout: "/home/dev\n/home/dev/.custom-herdr", stderr: "" };
+    if (cmd === "git" && opts?.on === "studio") return { code: 0, stdout: "# branch.head main\0", stderr: "" };
+    if (cmd === "git" && opts?.on === "vps") throw new Error("machine vps is unreachable");
+    return { code: 0, stdout: "# branch.head local-branch\0", stderr: "" };
+  };
+  const fakeRead = async (path, opts) => {
+    calls.push(["readTextFile", path, opts]);
+    if (path === "/home/dev/.custom-herdr/shared.json" && opts?.on === "studio") {
+      return JSON.stringify({ [KEY]: { projects: [{ path: "/home/dev/work/app", added: 1, opened: 3 }] } });
+    }
+    return null;
+  };
+  const fakeHc = async () => ({
+    code: 0,
+    stdout: JSON.stringify({ machines: [{ name: "studio", state: "connected" }, { name: "tmp", state: "connected", temporary: true }] }),
+    stderr: "",
+  });
+
+  assert.deepEqual((await listMachines(fakeHc)).map(m => m.name), ["studio"]);
+  const env = await readRemoteEnvironment(fakeExec, "studio");
+  assert.deepEqual(env, { home: "/home/dev", appHome: "/home/dev/.custom-herdr" });
+
+  const loaded = await readRemoteProjects(fakeExec, fakeRead, "studio", env);
+  assert.equal(loaded.error, null);
+  assert.deepEqual(loaded.projects.map(p => [p.machine, p.path]), [["studio", "/home/dev/work/app"]]);
+
+  const seen = {};
+  await readStatuses(
+    fakeExec,
+    [
+      { path: "/local/app", machine: null },
+      { path: "/home/dev/work/app", machine: "studio" },
+      { path: "/srv/down", machine: "vps" },
+    ],
+    (item, status) => { seen[projectKey(item.path, item.machine)] = status; },
+  );
+  assert.equal(seen[projectKey("/local/app", null)].branch, "local-branch");
+  assert.equal(seen[projectKey("/home/dev/work/app", "studio")].branch, "main");
+  assert.equal(seen[projectKey("/srv/down", "vps")].offline, true);
+  assert.equal(seen[projectKey("/srv/down", "vps")].error, "offline");
 });

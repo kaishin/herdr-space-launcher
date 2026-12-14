@@ -1,5 +1,5 @@
 {
   "place": "none",
   "title": "Spaces",
-  "overlay": { "kind": "popup", "at": "top", "offset": 40, "width": 640, "height": 460, "props": { "launcher": true } }
+  "overlay": { "kind": "popup", "at": "top", "offset": 40, "width": 640, "height": 500, "props": { "launcher": true } }
 }

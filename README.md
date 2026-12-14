@@ -7,10 +7,11 @@ A project launcher for the [Herdr](https://herdr.dev) desktop app. A key (or an 
 ## What it does
 
 - Lists projects with name, path, branch, ahead/behind, and **clean** / **N changed** / **N conflicted**. Plain folders say **folder**; a deleted folder says **missing** and cannot be opened.
-- Live search over name, path and branch. Every word must match. Name matches rank first, then path, then branch, then a loose in-order match on the name (`cnjr` finds Conjure). With no query, the most recently opened projects come first.
-- **Enter** goes to the space that already shows the project (tagged **open**), else starts a new local space there. **⌘Enter** always starts a new space. New spaces are unnamed, as in the shipped worktree mod: Herdr names them after the repo, else the folder.
-- The last row, **+ add folder…**, adds a project with the system folder picker. **×** (or **⌘⌫**) removes the selected project from the list. It never touches the folder.
-- Git status is read when the popup opens (at most six `git status` processes at once). Refresh reads it again.
+- Works across connected `hc` machines: when remote machines are configured, a machine filter bar appears at the top (**All**, **This computer**, and each remote machine with connection status; press **Tab** / **⇧Tab** to cycle) and each row carries a machine badge. Each machine manages its own local project list; remote projects are read from that machine's `shared.json`.
+- Live search over name, path, machine and branch. Every word must match. Name matches rank first, then path, then machine, then branch, then a loose in-order match on the name (`cnjr` finds Conjure). With no query, the most recently opened projects come first.
+- **Enter** goes to the space on that machine that already shows the project (tagged **open**), else starts a new space on that machine there. **⌘Enter** always starts a new space. New spaces are unnamed, as in the shipped worktree mod: Herdr names them after the repo, else the folder.
+- On **All** or **This computer**, the last row (**+ add folder…**) adds a local project with the system folder picker. **×** (or **⌘⌫**) removes the selected local project from the list. It never touches the folder. Remote folders are added on their own machine.
+- Git status is read when the popup opens (at most six `git status` processes per machine at once). Refresh reads it again.
 
 ## Where the list lives
 
@@ -20,7 +21,9 @@ Herdr shared state, key `space-launcher.projects.v1`, which Herdr persists in `~
 { "projects": [{ "path": "/Users/you/Developer/Projects/app", "added": 0, "opened": 1763830000000 }] }
 ```
 
-The first copy that runs fills the list once from the child folders of `~/Developer/Projects` (`SEED_ROOTS` in `model.js`). An empty result is saved too, so it does not rescan. To reseed, quit Herdr, delete that one key from `shared.json`, and start Herdr again. Do not delete `shared.json`; it belongs to every mod.
+Each machine stores only its own local projects under `space-launcher.projects.v1`. When remote `hc` machines are connected, the launcher reads each remote machine's `shared.json` (`$HERDR_APP_HOME/shared.json`, defaulting to `~/.config/herdr-app/shared.json`) without modifying it. Local recency for remote projects opened from this window is kept separately under `space-launcher.remote-opened.v1`.
+
+The first copy that runs fills the local list once from the child folders of `~/Developer/Projects` (`SEED_ROOTS` in `model.js`). An empty result is saved too, so it does not rescan. To reseed, quit Herdr, delete that one key from `shared.json`, and start Herdr again. Do not delete `shared.json`; it belongs to every mod.
 
 ## Open it with a key
 
@@ -68,10 +71,9 @@ npm run check   # herdr-app check mods/SpaceLauncher
 
 | Scope | Access |
 | --- | --- |
-| Runs | `git -C <project> status` (read-only: `--no-optional-locks`, fsmonitor off) and, once, `find ~/Developer/Projects -maxdepth 1`. |
-| Writes | Its shared-state key, and `space.new` / `space.select`. |
-| Never does | Network requests, remote machines, changes to project folders. |
-
-Local projects only. Remote machines are not listed or searched.
+| Runs | `git -C <project> status` (read-only: `--no-optional-locks`, fsmonitor off) locally and on connected `hc` machines, `hc machine ls --json`, remote `$HOME` / `$HERDR_APP_HOME` lookup, and (once locally) `find ~/Developer/Projects -maxdepth 1`. |
+| Reads | Remote machines' `shared.json` (read-only) via Herdr's `readTextFile(..., { on })`. |
+| Writes | Its own local shared-state keys (`space-launcher.projects.v1`, `space-launcher.remote-opened.v1`), and `space.new` / `space.select`. |
+| Never does | Direct network requests, writes to remote `shared.json`, or changes to project folders. |
 
 Licensed under the [MIT license](LICENSE). Icons: Lucide, ISC (`mods/SpaceLauncher/icons/LICENSE`).
